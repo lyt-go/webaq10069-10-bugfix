@@ -15,7 +15,9 @@
 │   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
 │   ├── src/domain/           每个模块独立数据计算与状态逻辑
 │   ├── src/api/local-service.ts   本地数据服务：列表、筛选、动作流转、导出
+│   ├── src/atlas/protocol.ts  生产图册访问协议：当前发布、图册会话、分片访问记录
 │   ├── src/data/             模块元数据 / 示例数据 / localStorage 持久化
+│   ├── desk.html / desk.js / profile.js   生产图册（模拟线上打开的旧发布窗口，按需加载分片）
 │   └── vite.config.ts        dev server 配置（open: false，无 /api 代理）
 ├── .gitignore
 └── docker-compose.yml
@@ -70,3 +72,15 @@ npm run build
 - 状态流转由 `local-service.ts` 统一落盘，模块级字段校验和动作规则在
   `frontend/src/domain/<模块>.ts`，共享页面不写业务判断。
 - 想回到初始数据：清掉浏览器里 `chunk-station:entries` 这一项，或调用 `resetModule(模块)`。
+
+## 运行时块 ↔ 死码检测 ↔ 生产图册
+
+- 运行时块「确认块」会把该构建设为当前发布（`chunk-station:current-release`），并把仍在线
+  使用的脚本对应的死码记录交接撤回：包含清单内的文件，以及当前发布图册会话声明的按需分片。
+  撤回该运行时块时，如果它正是当前发布，当前发布标记同步撤销。
+- `desk.html` 是生产图册窗口：打开时按当时的当前发布登记会话（原发布），点击「查看沿线剖面」
+  才按需请求 `profile.js` 分片，每一笔请求都写进 `chunk-station:atlas-access`。
+- 死码检测「确认死码」必须依据原发布图册的真实访问结果：分片还没读完则本次不确认；图册实际
+  取得后才交付清理，并把认定依据的访问编号写进附注；图册没取到则分片留在原单待核。不同发布
+  版本的同名响应不能充当旧图册已安全清理的事实。
+- 图册页面上有两个演练开关：挂起分片响应（模拟旧分片还在传输）、模拟旧分片已无法取得。

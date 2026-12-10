@@ -1,3 +1,4 @@
+import { chunkBaseName } from '@/atlas/protocol'
 import type { EntryRow } from '@/data/types'
 
 export const MODULE = 'runtime'
@@ -113,4 +114,27 @@ export function checkManifestAgainstDeadCode(runtimeRows: EntryRow[], deadCodeRo
       return { chunk: String(r['块标识'] ?? ''), deadModules: dead }
     })
     .filter(r => r.deadModules.length > 0)
+}
+
+/**
+ * 运行时块确认后要交接撤回的死码记录：
+ * - 文件还在确认后的包含清单里，说明仍在线使用，死码认定属于误判，撤回以免误清理；
+ * - 文件是当前发布图册会话声明的按需分片（不一定写进清单），同样仍在线使用，
+ *   只保护生效版本属于本次发布的记录，旧发布的候选留给死码检测按真实访问结果认定。
+ */
+export function deadRowsToProtect(
+  runtimeRow: EntryRow,
+  deadRows: EntryRow[],
+  liveLazyChunks: ReadonlySet<string>,
+): EntryRow[] {
+  const manifest = String(runtimeRow['包含清单'] ?? '')
+  const modules = manifest.split(/[,，;；\s]+/).filter(Boolean)
+  const release = String(runtimeRow['生效版本'] ?? '').trim()
+  return deadRows.filter((row) => {
+    if (row.status === '已撤回') return false
+    const file = String(row['文件路径'] ?? '')
+    if (modules.some((m) => file.includes(m))) return true
+    if (!release || String(row['生效版本'] ?? '').trim() !== release) return false
+    return liveLazyChunks.has(chunkBaseName(file))
+  })
 }

@@ -125,6 +125,7 @@ import {
   batchRollback,
   exportAllToJSON,
 } from '@/api/local-service'
+import { liveAtlasSessions, readAtlasAccesses, readCurrentRelease } from '@/atlas/protocol'
 import { domainFor } from '@/domain'
 import { listRows } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
@@ -181,6 +182,20 @@ const crossModuleData = computed(() => {
     if (meta.key === 'runtime') {
       const deadRows = listRows('dead')
       items.push({ label: '已标记死码数', value: String(deadRows.length) })
+      const current = readCurrentRelease()
+      items.push({ label: '当前发布', value: current ? `${current.release}（${current.chunk}）` : '未设置' })
+    }
+    if (meta.key === 'dead') {
+      const sessions = liveAtlasSessions()
+      const accesses = readAtlasAccesses()
+      items.push({ label: '在线图册会话', value: String(sessions.length) })
+      const stateText: Record<string, string> = { requested: '请求中', loaded: '已取得', failed: '未取得' }
+      for (const access of accesses.slice(-3)) {
+        items.push({
+          label: `访问 ${access.id}`,
+          value: `${access.chunk}（发布 ${access.release}）${stateText[access.state] ?? access.state}`,
+        })
+      }
     }
     if (meta.key === 'imports') {
       const moduleRows = listRows('module')

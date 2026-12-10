@@ -1,7 +1,18 @@
+import {
+  chunkBaseName,
+  clearCurrentRelease,
+  liveAtlasSessions,
+  readAtlasAccesses,
+  readAtlasSessions,
+  readCurrentRelease,
+  writeCurrentRelease,
+} from '@/atlas/protocol'
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import { evaluateCleanupGate } from '@/domain/dead'
+import { deadRowsToProtect } from '@/domain/runtime'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -48,7 +59,8 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+// 通用状态流转：只负责把记录流转到动作对应的状态并落盘。
+function applyTransition(key: string, id: number, action: string): ActionResult {
   const meta = moduleMeta(key)
   const target = domainFor(key).actionTarget(action)
   if (!target) {
@@ -77,6 +89,26 @@ export function runAction(key: string, id: number, action: string): ActionResult
   next[index] = updated
   saveRows(key, next)
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+}
+
+// 各模块的主确认动作（actions[0]）要走自己的跨模块办理，而不是只改单条状态。
+const PRIMARY_ACTION_HANDLERS: Record<string, (id: number) => ActionResult> = {
+  runtime: (id) => confirmRuntimeAndCleanDead(id),
+  dead: (id) => confirmDeadWithAtlasCheck(id),
+}
+
+export function runAction(key: string, id: number, action: string): ActionResult {
+  const meta = moduleMeta(key)
+  const handler = PRIMARY_ACTION_HANDLERS[key]
+  if (handler && action === meta.actions[0]) {
+    return handler(id)
+  }
+  const result = applyTransition(key, id, action)
+  // 撤回运行时块时，如果它正是当前发布，同步撤销当前发布标记
+  if (result.ok && key === 'runtime' && action === '撤回记录') {
+    clearCurrentReleaseIfMatches(id)
+  }
+  return result
 }
 
 export function resetModule(key: string): PageResult {
@@ -297,26 +329,101 @@ export function generateCrossModuleReport(): CrossModuleReport {
 
 // ===== 运行时块跨模块清理操作 =====
 
-// 确认"运行时块"后检查并移除已标记的死码
+// 确认"运行时块"：设为当前发布，并把仍在线使用的脚本对应的死码记录交接撤回
 export function confirmRuntimeAndCleanDead(runtimeId: number): ActionResult {
-  const result = runAction('runtime', runtimeId, '确认块')
+  const result = applyTransition('runtime', runtimeId, '确认块')
   if (!result.ok) return result
-  const runtimeRows = listRows('runtime')
-  const rt = runtimeRows.find(r => Number(r.id) === runtimeId)
+  const rt = listRows('runtime').find(r => Number(r.id) === runtimeId)
   if (!rt) return { ok: true, message: '运行时块已确认' }
-  const manifest = String(rt['包含清单'] ?? '')
-  const manifestModules = manifest.split(/[,，;；\s]+/).filter(Boolean)
-  const deadRows = listRows('dead')
-  let cleaned = 0
-  for (const deadRow of deadRows) {
-    const fileName = String(deadRow['文件路径'] ?? '')
-    if (manifestModules.some(m => fileName.includes(m)) && deadRow.status !== '已撤回') {
-      const next = deadRows.map(r => r.id === deadRow.id ? { ...r, status: '已撤回', abnormal: true, pending: false } : r)
-      saveRows('dead', next)
-      cleaned++
+
+  // 确认块即把该构建设为当前发布，之后打开的图册窗口都按这个版本登记会话
+  const release = String(rt['生效版本'] ?? '').trim() || String(rt['块标识'] ?? '')
+  writeCurrentRelease({ release, chunk: String(rt['块标识'] ?? ''), at: new Date().toISOString() })
+
+  // 仍在线使用的脚本不能被误撤：清单内的，以及当前发布图册后来按需加载的分片
+  const liveLazyChunks = new Set<string>()
+  for (const session of liveAtlasSessions()) {
+    if (session.release !== release) continue
+    for (const name of session.chunks ?? []) {
+      const chunk = chunkBaseName(String(name))
+      if (chunk) liveLazyChunks.add(chunk)
     }
   }
-  return { ok: true, message: `运行时块已确认，自动清理了 ${cleaned} 条关联死码` }
+  const deadRows = listRows('dead')
+  const protectedRows = deadRowsToProtect(rt, deadRows, liveLazyChunks)
+  if (protectedRows.length > 0) {
+    const protectedIds = new Set(protectedRows.map((row) => Number(row.id)))
+    saveRows('dead', deadRows.map((row) =>
+      protectedIds.has(Number(row.id))
+        ? { ...row, status: '已撤回', abnormal: true, pending: false }
+        : row,
+    ))
+  }
+  return {
+    ok: true,
+    message: `运行时块已确认并设为当前发布（${release}），交接撤回 ${protectedRows.length} 条仍在线使用的死码记录`,
+  }
+}
+
+// 撤回的运行时块如果正是当前发布，撤销当前发布标记
+function clearCurrentReleaseIfMatches(runtimeId: number): void {
+  const row = listRows('runtime').find(r => Number(r.id) === runtimeId)
+  const current = readCurrentRelease()
+  if (!row || !current) return
+  const release = String(row['生效版本'] ?? '').trim() || String(row['块标识'] ?? '')
+  if (current.chunk === String(row['块标识'] ?? '') && current.release === release) {
+    clearCurrentRelease()
+  }
+}
+
+// ===== 死码确认前的原发布访问核对 =====
+
+// 确认"死码检测"：必须依据原发布图册的真实访问结果，不能绕开直接交付清理
+export function confirmDeadWithAtlasCheck(deadId: number): ActionResult {
+  const row = listRows('dead').find(r => Number(r.id) === deadId)
+  if (!row) return { ok: false, message: `没有找到编号为 ${deadId} 的死码检测` }
+  if (row.status === '已确认') {
+    return { ok: true, message: '死码检测已确认死码，当前状态「已确认」' }
+  }
+  const release = String(row['生效版本'] ?? '').trim()
+  const chunk = chunkBaseName(String(row['文件路径'] ?? ''))
+  const gate = evaluateCleanupGate(row, readAtlasSessions(), readAtlasAccesses())
+
+  if (gate.kind === 'waiting') {
+    return {
+      ok: false,
+      message: `分片 ${chunk} 的原发布（${release}）图册还没读完，等真实访问结果出来再认定，本次未确认`,
+    }
+  }
+  if (gate.kind === 'blocked') {
+    const ids = gate.failed.map((access) => access.id).join('、')
+    return {
+      ok: false,
+      message: `原发布（${release}）图册未能取得分片 ${chunk}（访问 ${ids}），该分片留在原单待核，不能算作本次可清理的文件`,
+    }
+  }
+
+  const result = applyTransition('dead', deadId, '确认死码')
+  if (!result.ok) return result
+  if (gate.kind === 'ready') {
+    // 把认定依据的那几笔真实访问写进附注，重开这条办理能复核是哪一笔响应
+    const ids = gate.evidence.map((access) => access.id).join('、')
+    appendNote(deadId, `复核依据：原发布（${release}）图册访问 ${ids}，分片 ${chunk} 已取得`)
+    return { ok: true, message: `死码检测已确认死码，当前状态「已确认」（依据原发布访问 ${ids}）` }
+  }
+  return { ok: true, message: '死码检测已确认死码，当前状态「已确认」（无在线图册依赖，直接交付清理）' }
+}
+
+// 把复核依据追加到记录附注里，重复确认不重复写
+function appendNote(deadId: number, note: string): void {
+  const rows = listRows('dead')
+  const index = rows.findIndex((row) => Number(row.id) === deadId)
+  if (index < 0) return
+  const current = String(rows[index]['附注'] ?? '')
+  if (current.includes(note)) return
+  const next = [...rows]
+  next[index] = { ...rows[index], 附注: current ? `${current}；${note}` : note }
+  saveRows('dead', next)
 }
 
 // ===== 体积关联导出 =====

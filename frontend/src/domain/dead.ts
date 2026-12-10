@@ -1,3 +1,4 @@
+import { chunkBaseName, type AtlasAccess, type AtlasSession } from '@/atlas/protocol'
 import type { EntryRow } from '@/data/types'
 
 export const MODULE = 'dead'
@@ -125,4 +126,58 @@ export function deadCodeByDirectory(rows: EntryRow[]): Record<string, number> {
     dist[dir] = (dist[dir] || 0) + 1
   }
   return dist
+}
+
+// ===== 交付清理前的原发布访问核对 =====
+
+export type CleanupGate =
+  // 没有在线图册依赖这份文件，可以直接交付清理
+  | { kind: 'independent' }
+  // 原发布图册已经实际取得该分片，可以交付清理；evidence 是认定依据的那几笔访问
+  | { kind: 'ready'; evidence: AtlasAccess[] }
+  // 原发布图册还没读完该分片（未请求或请求未返回），本次不能确认，等真实访问结果
+  | { kind: 'waiting'; pending: { sessionId: string; chunk: string }[] }
+  // 原发布图册实际请求过但没取到，分片留在原单待核，不能算作本次可清理
+  | { kind: 'blocked'; failed: AtlasAccess[] }
+
+// 取某只图册会话对某个分片的最后一笔访问（会话内按写入顺序取最新）
+function latestAccessOf(accesses: AtlasAccess[], sessionId: string, chunk: string): AtlasAccess | undefined {
+  let latest: AtlasAccess | undefined
+  for (const access of accesses) {
+    if (access.sessionId === sessionId && chunkBaseName(String(access.chunk ?? '')) === chunk) {
+      latest = access
+    }
+  }
+  return latest
+}
+
+/**
+ * 核对死码候选能否交付清理：
+ * - 只认候选自己生效版本（原发布）的在线图册会话；
+ * - 不同发布版本的同名响应不能充当旧图册已安全清理的事实；
+ * - 已关闭的窗口不再挂起清理，它的访问也不再作为待核依据。
+ */
+export function evaluateCleanupGate(
+  row: EntryRow,
+  sessions: AtlasSession[],
+  accesses: AtlasAccess[],
+): CleanupGate {
+  const release = String(row['生效版本'] ?? '').trim()
+  const chunk = chunkBaseName(String(row['文件路径'] ?? ''))
+  if (!release || !chunk) return { kind: 'independent' }
+  const live = sessions.filter(
+    (session) =>
+      !session.closedAt &&
+      session.release === release &&
+      Array.isArray(session.chunks) &&
+      session.chunks.some((name) => chunkBaseName(String(name)) === chunk),
+  )
+  if (live.length === 0) return { kind: 'independent' }
+  const latest = live.map((session) => latestAccessOf(accesses, session.id, chunk))
+  const failed = latest.filter((access): access is AtlasAccess => !!access && access.state === 'failed')
+  if (failed.length > 0) return { kind: 'blocked', failed }
+  if (latest.every((access) => !!access && access.state === 'loaded')) {
+    return { kind: 'ready', evidence: latest as AtlasAccess[] }
+  }
+  return { kind: 'waiting', pending: live.map((session) => ({ sessionId: session.id, chunk })) }
 }
